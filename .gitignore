@@ -1,0 +1,17 @@
+/work/
+/build*/
+/dist/
+*.dll
+*.exe
+*.log
+*.zip
+__pycache__/
+*.pyc
+.vs/
+# Saves, backups and proprietary game data never belong in this repository.
+*.dat
+*.bin
+*.resources
+*.pindex
+*.index
+*.decl
