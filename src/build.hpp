@@ -3,7 +3,7 @@
 
 namespace doom {
 // Exact executable hashes and RVAs keep unknown game updates from receiving
-// hooks built for a different layout. The first test build supports OpenGL.
+// hooks built for a different layout. This release supports OpenGL.
 struct Build {
     const wchar_t* executable;
     const char* sha256;

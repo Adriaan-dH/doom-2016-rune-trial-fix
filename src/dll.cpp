@@ -4,6 +4,8 @@
 #include <MinHook.h>
 #include "build.hpp"
 #include "reward_policy.hpp"
+#include "circle_policy.hpp"
+#include "circle_build.hpp"
 #include "console_input.hpp"
 #include <array>
 #include <atomic>
@@ -19,11 +21,11 @@
 #include <vector>
 
 namespace {
-constexpr const char* version = "0.1.0-dev";
+constexpr const char* version = "0.2.0";
 uintptr_t image = 0;
 wchar_t game_directory[MAX_PATH]{}, ini_path[MAX_PATH]{};
 // Keep the unproven reward experiment opt-in. Diagnostics remain available.
-bool repair_rewards = false, console_enabled = true, trace_inventory = true;
+bool repair_rewards = false, console_enabled = true, trace_inventory = true, circle_enabled = true;
 std::atomic<int> ready{0};
 using Qpc = BOOL(WINAPI*)(LARGE_INTEGER*);
 Qpc real_qpc = nullptr;
@@ -176,7 +178,7 @@ uintptr_t local_player(uintptr_t game) noexcept {
 }
 
 struct CampaignContext {
-    uintptr_t player = 0, slot_record = 0;
+    uintptr_t player = 0, slot_record = 0, user = 0, profile = 0;
     char slot[24]{};
     int mode = 0;
     bool alternate_exit = false;
@@ -200,6 +202,8 @@ CampaignContext campaign_context(uintptr_t game) noexcept {
     auto profile = read_field<uintptr_t>(user, doom::layout::cached_profile);
     if (!profile)
         return result;
+    result.user = user;
+    result.profile = profile;
     const int index = result.slot[8] - '0';
     const int count = read_field<int>(profile, doom::layout::profile_slot_count);
     if (count <= index || count > doom::layout::campaign_slots)
@@ -232,13 +236,246 @@ uint16_t owned_runes(uintptr_t player) noexcept {
     return mask;
 }
 
+// Achievement requests run on the engine's platform-update path. Load and
+// console hooks only publish a request, so they never award from a loading task.
+std::atomic<uint64_t> circle_generation{0};
+std::atomic<uintptr_t> circle_queued_game{0};
+std::atomic<bool> circle_stored{false}, circle_pump_seen{false};
+std::atomic<unsigned> circle_request_count{0};
+std::atomic_flag circle_busy = ATOMIC_FLAG_INIT;
+doom::circle::RetryWindow circle_window;
+uint64_t circle_seen_generation = 0;
+using AchievementPump = void (*)(uintptr_t);
+using AchievementStored = void (*)(uintptr_t, uintptr_t);
+AchievementPump original_achievement_pump = nullptr;
+AchievementStored original_achievement_stored = nullptr;
+
+// Steamworks uses the default Windows x64 layout for this callback. Assert
+// every inspected offset so a compiler layout change cannot fake confirmation.
+struct StoredAchievementEvent {
+    uint64_t game_id;
+    bool group;
+    char name[128];
+    uint8_t padding[3];
+    uint32_t current_progress, maximum_progress;
+};
+static_assert(offsetof(StoredAchievementEvent, name) == 9);
+static_assert(offsetof(StoredAchievementEvent, current_progress) == 140);
+static_assert(offsetof(StoredAchievementEvent, maximum_progress) == 144);
+static_assert(sizeof(StoredAchievementEvent) == 152);
+
+// Match the definition catalog against the acquired-perk pointer list, the
+// same identity comparison used by the native ownership check. Trial menus
+// and trial completion checkmarks alone do not establish campaign ownership.
+doom::circle::Inventory canonical_runes(uintptr_t player) noexcept {
+    if (!player || read_field<uintptr_t>(player) != image + doom::player_vtable)
+        return {};
+    const auto definition = read_field<uintptr_t>(player, doom::circle::build::player_definition);
+    if (read_field<int>(definition, doom::circle::build::rune_catalog_count) != 12)
+        return {};
+    const auto catalog = read_field<uintptr_t>(definition, doom::circle::build::rune_catalog);
+    const auto manager = player + doom::perk_manager;
+    const int acquired_count = read_field<int>(manager, doom::layout::acquired_perk_count);
+    const auto acquired = read_field<uintptr_t>(manager, doom::layout::acquired_perks);
+    if (!catalog || acquired_count < 0 || acquired_count > 1024 || (acquired_count && !acquired))
+        return {};
+    doom::circle::Catalog result;
+    for (int index = 0; index < 12; ++index) {
+        const auto perk = read_field<uintptr_t>(catalog, index * sizeof(uintptr_t));
+        char name[192]{};
+        if (!read_text(read_field<uintptr_t>(perk, doom::layout::decl_name), name, sizeof(name)))
+            return {};
+        bool owned = false;
+        for (int i = 0; i < acquired_count; ++i)
+            if (read_field<uintptr_t>(acquired, i * sizeof(uintptr_t)) == perk) {
+                owned = true;
+                break;
+            }
+        // Match both the native earned-stat ID and its exact canonical name.
+        // Trial-menu checkmarks or runes owned on another slot do not qualify.
+        result.add(rune_id(perk), name, owned);
+    }
+    return result.finish();
+}
+
+bool campaign_mode() noexcept {
+    const auto shell = read_field<uintptr_t>(image + doom::circle::build::shell_global);
+    const auto table = read_field<uintptr_t>(shell);
+    if (!shell ||
+        read_field<uintptr_t>(table, doom::circle::build::game_mode_slot) !=
+            image + doom::circle::build::native_game_mode ||
+        read_field<uintptr_t>(table, doom::circle::build::arcade_check_slot) !=
+            image + doom::circle::build::native_arcade_check)
+        return false;
+    if (read_field<int>(shell, doom::circle::build::shell_arcade_mode))
+        return false;
+    const auto value = at<uintptr_t (*)(uintptr_t)>(doom::circle::build::native_game_mode)(shell);
+    char mode[32]{};
+    return read_text(value, mode, sizeof(mode)) && std::strcmp(mode, "campaign") == 0;
+}
+
+uintptr_t native_achievement_system() noexcept {
+    const auto session = read_field<uintptr_t>(image + doom::opengl.session);
+    const auto system = read_field<uintptr_t>(session, doom::circle::build::session_achievements);
+    return read_field<uintptr_t>(system) == image + doom::circle::build::achievement_vtable ? system : 0;
+}
+
+bool circle_steam_state(bool& unlocked) noexcept {
+    // Read only this achievement through the same Steam accessor and query
+    // slot used by the game's own implementation. Awarding is left to DOOM.
+    const auto getter = read_field<uintptr_t>(image + doom::circle::build::steam_user_stats_import);
+    if (!getter)
+        return false;
+    const auto stats = reinterpret_cast<uintptr_t (*)()>(getter)();
+    const auto table = read_field<uintptr_t>(stats);
+    const auto query = read_field<uintptr_t>(table, doom::circle::build::steam_get_achievement_slot);
+    if (!stats || !query)
+        return false;
+    unlocked = false;
+    return reinterpret_cast<bool (*)(uintptr_t, const char*, bool*)>(query)(stats, doom::circle::backend_name,
+                                                                            &unlocked);
+}
+
+void queue_circle_check(uintptr_t game) noexcept {
+    if (!circle_enabled || !game)
+        return;
+    // Publish the game pointer before the generation counter. The platform
+    // thread acquires that counter before starting a fresh retry window.
+    circle_queued_game.store(game, std::memory_order_relaxed);
+    circle_generation.fetch_add(1, std::memory_order_release);
+}
+
+// Revalidate the live campaign on every attempt. A level transition or a
+// changed slot must never reuse an earlier inventory eligibility decision.
+void process_circle_check(uintptr_t system) {
+    if (!circle_enabled || circle_busy.test_and_set(std::memory_order_acquire))
+        return;
+    struct Unlock {
+        ~Unlock() {
+            circle_busy.clear(std::memory_order_release);
+        }
+    } unlock;
+    const uint64_t now = GetTickCount64();
+    const uint64_t generation = circle_generation.load(std::memory_order_acquire);
+    if (generation != circle_seen_generation) {
+        circle_seen_generation = generation;
+        circle_window.begin(now);
+        circle_request_count.store(0);
+        log("Circle achievement check queued after native inventory load or manual request.");
+    }
+    if (!circle_window.active)
+        return;
+    if (circle_stored.load()) {
+        circle_window.active = false;
+        return;
+    }
+    if (circle_window.expired(now)) {
+        log(circle_window.accepted
+                ? "Circle award accepted locally. Steam storage confirmation was not observed."
+                : "Circle check timed out or exhausted its bounded requests. Use runeFixRecheck to retry.");
+        circle_window.active = false;
+        return;
+    }
+    if (!circle_window.due(now))
+        return;
+    circle_window.defer(now);
+    const auto game = read_field<uintptr_t>(image + doom::opengl.game);
+    if (!game || game != circle_queued_game.load() || system != native_achievement_system())
+        return;
+    const auto current = campaign_context(game);
+    if (!current.player || !current.user || !current.profile || !current.slot_record)
+        return;
+    const auto inventory = canonical_runes(current.player);
+    if (!inventory.valid)
+        return;
+    const bool outside_trial = read_field<int>(game, doom::trial_runtime + doom::layout::trial_state) == 0;
+    const bool valid_slot = current.mode == int(doom::SlotMode::none) && !current.alternate_exit;
+    const bool campaign = campaign_mode();
+    if (!doom::circle::eligible(campaign, outside_trial, valid_slot, inventory)) {
+        char line[192]{};
+        std::snprintf(
+            line, sizeof(line),
+            "Circle check skipped | slot=%s owned=%u/12 | requires normal campaign and all canonical runes.",
+            current.slot, doom::circle::count(inventory.owned));
+        log(line);
+        circle_window.active = false;
+        return;
+    }
+    bool unlocked = false;
+    if (!circle_steam_state(unlocked))
+        return; // Steam has not supplied achievement data yet.
+    if (unlocked && circle_window.requests == 0) {
+        log("The Circle Is Complete is already unlocked in Steam's current achievement data.");
+        circle_window.active = false;
+        return;
+    }
+    if (!circle_window.may_request(now))
+        return;
+    // The target is a fixed native enum, never a user-supplied ID. This calls
+    // DOOM's original achievement routine after proving the actual ownership.
+    at<void (*)(uintptr_t, uintptr_t, int)>(doom::circle::build::native_unlock)(system, current.user,
+                                                                                doom::circle::achievement_id);
+    bool after = false;
+    const bool accepted = circle_steam_state(after) && after;
+    circle_window.submitted(now, accepted);
+    circle_request_count.store(circle_window.requests);
+    log(accepted
+            ? "Circle achievement request accepted by the game's native award path. Awaiting Steam stored callback."
+            : "Circle native request was not accepted yet. A bounded retry remains available.");
+    // Flush through the game's normal pending-stats method. This preserves its
+    // own profile bookkeeping and the existing Steam callback registration.
+    original_achievement_pump(system);
+}
+
+void achievement_pump(uintptr_t system) {
+    original_achievement_pump(system);
+    if (!circle_pump_seen.exchange(true))
+        log("Native achievement update hook is active.");
+    process_circle_check(system);
+}
+
+void achievement_stored(uintptr_t system, uintptr_t event) {
+    original_achievement_stored(system, event);
+    StoredAchievementEvent value{};
+    SIZE_T bytes = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(event), &value, sizeof(value),
+                           &bytes) ||
+        bytes != sizeof(value) || !std::memchr(value.name, 0, sizeof(value.name)))
+        return;
+    if (doom::circle::stored_completion(value.game_id, value.name, value.current_progress,
+                                        value.maximum_progress)) {
+        circle_stored.store(true);
+        log("Steam confirmed The Circle Is Complete was fully unlocked and stored.");
+    }
+}
+
+void describe_circle(bool to_console) {
+    const auto game = read_field<uintptr_t>(image + doom::opengl.game);
+    const auto current = campaign_context(game);
+    const auto inventory = canonical_runes(current.player);
+    bool unlocked = false;
+    const bool ready = circle_steam_state(unlocked);
+    char line[256]{};
+    std::snprintf(line, sizeof(line),
+                  "Circle | canonicalCatalog=%s owned=%u/12 Steam=%s requests=%u stored=%s automatic=%s",
+                  inventory.valid ? "valid" : "unavailable", doom::circle::count(inventory.owned),
+                  !ready     ? "unavailable"
+                  : unlocked ? "unlocked"
+                             : "locked",
+                  circle_request_count.load(), circle_stored.load() ? "confirmed" : "not observed",
+                  circle_enabled ? "on" : "off");
+    log(line);
+    if (to_console)
+        at<void (*)(const char*, ...)>(doom::opengl.print)("%s\n", line);
+}
+
 void describe(const char* event, uintptr_t game, bool to_console = false) noexcept {
     const auto current = campaign_context(game);
     const int state = game ? read_field<int>(game, doom::trial_runtime + doom::layout::trial_state) : -1;
     const auto runes = owned_runes(current.player);
     char line[512]{};
     std::snprintf(line, sizeof(line),
-                  "%s | slot=%s mode=%d state=%d ownedRunes=0x%03x BloodFueled=%s rewards=%s", event,
+                  "%s | slot=%s mode=%d state=%d ownedRunes=0x%03x BloodFueled=%s rewardExperiment=%s", event,
                   current.slot[0] ? current.slot : "none", current.mode, state, unsigned(runes),
                   !current.player     ? "unavailable"
                   : runes & (1u << 8) ? "owned"
@@ -304,12 +541,15 @@ void save_reward(uintptr_t game) {
     // The native save is asynchronous. Returning from this call confirms that
     // the function ran, not that the save is safely on disk yet.
     describe("Native reward save returned (disk completion not verified)", game);
+    queue_circle_check(game);
 }
 
 bool load_inventory(uintptr_t game, uintptr_t file) {
     const bool loaded = original_load(game, file);
     if (trace_inventory)
         describe(loaded ? "Native inventory load OK" : "Native inventory load failed", game);
+    if (loaded)
+        queue_circle_check(game);
     return loaded;
 }
 
@@ -326,21 +566,39 @@ struct CommandDefinition {
 static_assert(sizeof(CommandDefinition) == 48);
 static_assert(offsetof(CommandDefinition, callback) == 0x10);
 static_assert(offsetof(CommandDefinition, flags) == 0x28);
-CommandDefinition status_definition{};
-std::atomic<bool> status_registered{false};
+std::array<CommandDefinition, 2> command_definitions{};
+std::atomic<bool> commands_registered{false};
 using Startup = void (*)();
 Startup original_startup = nullptr;
 void status(const void*) {
-    describe("DOOM Rune Trial Fix 0.1.0-dev", read_field<uintptr_t>(image + doom::opengl.game), true);
+    describe("DOOM Rune Trial Fix 0.2.0", read_field<uintptr_t>(image + doom::opengl.game), true);
+    describe_circle(true);
+}
+void recheck(const void*) {
+    if (!circle_enabled) {
+        at<void (*)(const char*, ...)>(doom::opengl.print)(
+            "CircleAchievement is disabled in the settings file.\n");
+        return;
+    }
+    queue_circle_check(read_field<uintptr_t>(image + doom::opengl.game));
+    at<void (*)(const char*, ...)>(doom::opengl.print)(
+        "Circle recheck queued. The award requires all twelve canonical runes in a campaign save.\n");
 }
 void startup() {
-    // Match the visibility and execution flags used by the exposed console commands.
-    if (!status_registered.exchange(true))
-        at<void* (*)(void*, const char*, void (*)(const void*), const char*, void*, uint32_t)>(
-            doom::opengl.command_ctor)(&status_definition, "runeFixStatus", status,
-                                       "Show the active slot and native rune ownership.", nullptr, 6);
+    if (!commands_registered.exchange(true)) {
+        const char* names[]{"runeFixStatus", "runeFixRecheck"};
+        const char* help[]{"Show native rune ownership and Circle achievement status.",
+                           "Recheck The Circle Is Complete after validating all twelve owned runes."};
+        void (*callbacks[])(const void*){status, recheck};
+        for (size_t i = 0; i < command_definitions.size(); ++i)
+            at<void* (*)(void*, const char*, void (*)(const void*), const char*, void*, uint32_t)>(
+                doom::opengl.command_ctor)(&command_definitions[i], names[i], callbacks[i], help[i], nullptr,
+                                           6);
+        log("Added runeFixStatus and runeFixRecheck with console registration flags 6.");
+    }
     original_startup();
 }
+
 using ProcessEvent = bool (*)(void*, const doom::InputEvent*, bool);
 ProcessEvent original_event = nullptr;
 doom::ConsoleInput console_input;
@@ -370,7 +628,8 @@ void initialize() {
     GetModuleFileNameW(nullptr, executable, MAX_PATH);
     if (hash_file(executable) != doom::opengl.sha256)
         throw std::runtime_error(
-            "Unsupported executable. This test build requires the verified OpenGL version.");
+            "Unsupported executable. This release requires the verified OpenGL version.");
+    circle_enabled = GetPrivateProfileIntW(L"Features", L"CircleAchievement", 1, ini_path) != 0;
     repair_rewards = GetPrivateProfileIntW(L"Features", L"RuneRewards", 0, ini_path) != 0;
     console_enabled = GetPrivateProfileIntW(L"Features", L"Console", 1, ini_path) != 0;
     trace_inventory = GetPrivateProfileIntW(L"Debug", L"TraceInventory", 1, ini_path) != 0;
@@ -379,6 +638,20 @@ void initialize() {
     verify_site(doom::opengl.load_inventory, "\x40\x55\x53\x56\x57\x41\x56\x48\x8b\xec\x48\x83\xec\x30", 14);
     verify_site(doom::opengl.startup, "\x48\x83\xec\x38", 4);
     verify_site(doom::opengl.console_event, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x32\xc0", 12);
+    verify_site(doom::circle::build::native_unlock, "\x40\x53\x56\x57\x48\x81\xec\x20\x01\x00\x00", 11);
+    verify_site(doom::circle::build::native_store_pump, "\x48\x83\xec\x28\x80\x79\x51\x00", 8);
+    verify_site(doom::circle::build::native_stored_callback, "\x4c\x8d\x4a\x09\x33\xc9", 6);
+    verify_site(doom::circle::build::native_game_mode, "\x48\x83\xec\x28\x48\x83\xc1\x20", 8);
+    verify_site(doom::circle::build::native_arcade_check, "\x83\xb9\x6c\x27\x01\x00\x00", 7);
+    char enum_name[64]{}, format[16]{};
+    const auto enum_pointer = read_field<uintptr_t>(image + doom::circle::build::achievement_enum_record);
+    if (!read_text(enum_pointer, enum_name, sizeof(enum_name)) ||
+        std::strcmp(enum_name, "GAME_ACHIEVEMENT_18") ||
+        read_field<uint64_t>(image + doom::circle::build::achievement_enum_record, 8) !=
+            doom::circle::achievement_id ||
+        !read_text(image + doom::circle::build::steam_name_format, format, sizeof(format)) ||
+        std::strcmp(format, "ach_%i"))
+        throw std::runtime_error("Circle achievement identity does not match the verified native enum");
     if (MH_Initialize() != MH_OK)
         throw std::runtime_error("Hook initialization failed");
     auto hook = [](uintptr_t rva, void* replacement, void** original) {
@@ -391,6 +664,10 @@ void initialize() {
          reinterpret_cast<void**>(&original_save));
     hook(doom::opengl.load_inventory, reinterpret_cast<void*>(load_inventory),
          reinterpret_cast<void**>(&original_load));
+    hook(doom::circle::build::native_store_pump, reinterpret_cast<void*>(achievement_pump),
+         reinterpret_cast<void**>(&original_achievement_pump));
+    hook(doom::circle::build::native_stored_callback, reinterpret_cast<void*>(achievement_stored),
+         reinterpret_cast<void**>(&original_achievement_stored));
     if (console_enabled) {
         hook(doom::opengl.startup, reinterpret_cast<void*>(startup),
              reinterpret_cast<void**>(&original_startup));
@@ -399,7 +676,7 @@ void initialize() {
     }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK)
         throw std::runtime_error("Could not enable native hooks");
-    log("Initialized DOOM Rune Trial Fix 0.1.0-dev for OpenGL.");
+    log("Initialized DOOM Rune Trial Fix 0.2.0 for OpenGL.");
 }
 
 BOOL WINAPI bootstrap_qpc(LARGE_INTEGER* counter) {
@@ -508,7 +785,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         return TRUE;
     slash[1] = 0;
     _snwprintf(ini_path, MAX_PATH, L"%lsdoom-rune-trial-fix.ini", game_directory);
-    log("Loading DOOM Rune Trial Fix 0.1.0-dev.");
+    log("Loading DOOM Rune Trial Fix 0.2.0.");
     if (!install_bootstrap()) {
         log("Startup timing import unavailable. Mod disabled.");
         ready.store(-1);

@@ -1,28 +1,39 @@
 # Implementation and building
 
-The DLL forwards DirectInput to the normal Windows system library. A startup timing hook defers initialization until outside the loader lock. The executable hash and hook-site bytes must match the supported build before any game hooks are enabled.
+The DLL forwards DirectInput to the Windows system library. A timing import hook defers initialization until outside the loader lock. The exact OpenGL executable hash, native code signatures and achievement identity are verified before hooks are enabled.
 
-## Diagnostics
+## Circle achievement reconciliation
 
-Three native functions are observed:
+The game declares The Circle Is Complete as native enum `GAME_ACHIEVEMENT_18`, value 18, with Steam key `ach_18`. Its normal achievement definition requires twelve profile-duration earned-rune statistics. Rune ownership is stored separately in the campaign perk manager.
 
-- `EndChallenge` decides trial success and updates normal gameplay state.
-- `SaveCompletedRuneTrialData` reloads the selected slot's campaign inventory, grants the current trial's missing reward and queues a native inventory save.
-- `LoadPlayerInventoryInfo` restores inventory when loading a campaign or replayed mission.
+An inventory load queues a check. The check runs on the game's native achievement-update path after a short delay, rather than awarding from the inventory loading callback. A manual `runeFixRecheck` queues the same check with the same guards.
 
-The log reports the selected campaign slot, native trial state and owned-rune bitmask. Ownership means membership in the native acquired-perk list. A return from the save function does not prove that its asynchronous disk write has finished.
+The check requires:
 
-`runeFixStatus` uses the same inventory reader. Its registration flags were corrected after the gameplay test. Compilation and DLL loading pass, but that command correction has not been verified in a running game. The console opening and closing behavior was verified.
+- A valid numbered campaign slot with one current native user and an initialized profile.
+- Normal campaign mode, with Arcade Mode excluded, and no active Rune Trial.
+- The player's canonical catalog of exactly twelve distinct base runes.
+- Correct native earned-stat IDs and exact declaration names for every catalog entry.
+- All twelve canonical declaration pointers present in that player's acquired-perk list.
+- Available Steam achievement data showing `ach_18` is still locked.
 
-## Optional reward experiment
+The DLL then calls DOOM's original `idAchievementSystemWin::AchievementUnlock` with the current native user and the fixed enum value 18. DOOM handles its own profile bookkeeping and pending stats store. The DLL does not call a Steam achievement setter directly or modify rune-earned counters to manufacture a completed history.
 
-`RuneRewards` is off by default, both in the settings file and when the file is absent.
+Steam's current achievement state is read through the same imported accessor and query slot used by the game. A successful local request and a stored achievement are logged separately. The native `UserAchievementStored_t` callback is observed without changing its payload. Only `ach_18`, DOOM's game ID and zero current and maximum progress count as a full storage confirmation. This follows the [Steamworks callback contract](https://partner.steamgames.com/doc/api/ISteamUserStats#UserAchievementStored_t).
 
-When enabled, the experiment observes a successful native trial transition from state 3 or 4 to state 5. It also requires a matching current trial, a reward declaring an earned-rune stat, a valid campaign slot, a recognized trial return mode and the normal result-screen exit path.
+Requests are limited to three per queued check, with ten seconds between requests and a ninety-second readiness deadline. Incomplete or invalid rune catalogs never qualify. An already unlocked achievement causes no award request.
 
-If all conditions pass and the slot is not already in mode 3, the experiment sets only that slot's return mode to 3. The result screen then uses the original reward-save function. It does not call Steam achievement setters, alter trial objectives or edit serialized saves directly.
+## Defaults and preserved diagnostics
 
-This branch was never needed during the observed Blood Fueled and Savagery trials. Both already returned in mode 3. Its usefulness as a repair remains unproven. See [findings](findings.md).
+The release needs only the DLL. Without an INI, its defaults enable the Circle check, console and inventory logging, while leaving the old reward experiment disabled. The optional `doom-rune-trial-fix.ini` in the source tree is for development and is not packaged.
+
+Press top-row **0** for the console and **Escape** to close it. `runeFixStatus` reports current ownership and achievement state. `runeFixRecheck` queues the same guarded check used automatically.
+
+## Earlier experiment
+
+The original trial-success, reward-save and inventory-load hooks remain available for logs. `runeFixStatus` reports ownership and Circle achievement state. Both console commands use registration flags 6, correcting the hidden-command issue from the first test build. The automatic award was verified live. Manual command execution remains a separate pending check.
+
+`RuneRewards` remains disabled by default. It preserves the earlier optional return-mode experiment. That experiment was not needed when the game awarded Savagery normally. It is separate from the new achievement reconciliation.
 
 ## Build
 
@@ -41,18 +52,18 @@ cmake -S . -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake -DCMAKE_BUILD
 cmake --build build-win --parallel
 ```
 
-Run the three generated Windows test executables on Windows after cross compilation. For the forwarding test, pass the full DLL path to `mod-loader-test.exe`.
+Run the four generated Windows test executables on Windows after cross compilation. Pass the full DLL path to `mod-loader-test.exe` for the forwarding check.
 
-An optional local package can be generated with:
+An optional local ZIP can be generated with:
 
 ```text
 python tools/package.py --build build/Release
 ```
 
-Use `--build build-win` for the cross build. Packaging creates a ZIP locally. It does not create a Git tag or GitHub release. CI builds and tests source without publishing binaries.
+Use `--build build-win` for the cross build. Packaging creates exactly two files in a local ZIP, `dinput8.dll` and `README.txt`, and does not create a Git tag or GitHub release. The README includes installation instructions and the required project and MinHook license notices. CI only builds and tests source.
 
 ## Supported layout and licenses
 
-Only the exact OpenGL executable hash in `src/build.hpp` is supported. Addresses are relative to the loaded image, so ASLR is supported. Unknown builds keep system DirectInput forwarding without game hooks.
+Only the exact OpenGL executable hash in `src/build.hpp` is supported. Game addresses are relative to the loaded image. Achievement-specific addresses are in `src/circle_build.hpp` and the pure eligibility and retry policy is in `src/circle_policy.hpp`. Unsupported builds keep system DirectInput forwarding without game hooks.
 
 The loader and console input router reuse MIT-licensed source from DOOM Offline Multiplayer. Its notice is preserved in `LICENSE`. MinHook retains its upstream license in `third_party/minhook`.

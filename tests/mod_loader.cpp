@@ -18,7 +18,7 @@ int wmain(int argc, wchar_t** argv) {
     static_assert(sizeof(version) == sizeof(version_symbol));
     std::memcpy(&version, &version_symbol, sizeof(version));
     auto create = GetProcAddress(dll, "DirectInput8Create");
-    if (!version || !create || std::strcmp(version(), "0.1.0-dev"))
+    if (!version || !create || std::strcmp(version(), "0.2.0"))
         return 2;
     using Create = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
     Create forward = nullptr;

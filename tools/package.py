@@ -1,10 +1,10 @@
-"""Build a minimal local test package. This script never publishes anything."""
+"""Build the minimal release ZIP. This script never publishes anything."""
 import argparse
 from pathlib import Path
 import struct
 import zipfile
 
-VERSION = "0.1.0-dev"
+VERSION = "0.2.0"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -20,24 +20,18 @@ def main():
         parser.error("The build output is not a Windows binary")
     if struct.unpack_from("<H", data, pe + 4)[0] != 0x8664:
         parser.error("The DLL must be built for x64")
+    # Include required notices in the README to keep the ZIP to two files.
     readme = (
-        "DOOM Rune Trial Investigation " + VERSION + "\n\n"
-        "Put dinput8.dll and doom-rune-trial-fix.ini in the DOOM folder,\n"
-        "beside DOOMx64.exe and DOOMx64vk.exe. Use OpenGL for this test build.\n\n"
-        "Diagnostic prototype. No repair was needed in the observed case.\n"
-        "The optional RuneRewards experiment is disabled by default.\n\n"
-        "Press top-row 0 for the console. Enter runeFixStatus to check\n"
-        "rune ownership. Press Escape to close the console.\n\n"
-        "Back up your saves before testing any reward experiment.\n"
+        "DOOM Rune Trial Fix " + VERSION + "\n\n"
+        "Close DOOM. Place dinput8.dll in the DOOM installation folder beside\n"
+        "DOOMx64.exe and DOOMx64vk.exe. Launch with OpenGL and load the campaign\n"
+        "slot that owns all twelve runes. Use Mission Select if it is complete.\n"
+        "The achievement check is automatic. No settings file is needed.\n\n"
+        "License notices\n\n"
     )
-    license_text = (ROOT / "LICENSE").read_text() + "\n\nMinHook license\n\n"
-    license_text += (ROOT / "third_party/minhook/LICENSE.txt").read_text()
-    files = {
-        "dinput8.dll": data,
-        "doom-rune-trial-fix.ini": (ROOT / "doom-rune-trial-fix.ini").read_bytes(),
-        "README.txt": readme.encode(),
-        "LICENSE.txt": license_text.encode(),
-    }
+    readme += (ROOT / "LICENSE").read_text() + "\n\n"
+    readme += (ROOT / "third_party/minhook/LICENSE.txt").read_text(encoding="utf-8-sig")
+    files = {"dinput8.dll": data, "README.txt": readme.encode("utf-8")}
     args.output.mkdir(parents=True, exist_ok=True)
     output = args.output / f"doom-rune-trial-fix-{VERSION}.zip"
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
