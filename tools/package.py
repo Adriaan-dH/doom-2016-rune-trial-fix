@@ -4,7 +4,7 @@ from pathlib import Path
 import struct
 import zipfile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,9 +24,9 @@ def main():
     readme = (
         "DOOM Rune Trial Fix " + VERSION + "\n\n"
         "Close DOOM. Place dinput8.dll in the DOOM installation folder beside\n"
-        "DOOMx64.exe and DOOMx64vk.exe. Launch with OpenGL and load the campaign\n"
-        "slot that owns all twelve runes. Use Mission Select if it is complete.\n"
-        "The achievement check is automatic. No settings file is needed.\n\n"
+        "DOOMx64.exe and DOOMx64vk.exe. Launch with OpenGL and load the affected\n"
+        "campaign slot. For Double Take, load Advanced Research Complex.\n"
+        "The checks are automatic. No settings file is needed.\n\n"
         "License notices\n\n"
     )
     readme += (ROOT / "LICENSE").read_text() + "\n\n"

@@ -23,9 +23,13 @@ Steam's current achievement state is read through the same imported accessor and
 
 Requests are limited to three per queued check, with ten seconds between requests and a ninety-second readiness deadline. Incomplete or invalid rune catalogs never qualify. An already unlocked achievement causes no award request.
 
+## Mission challenge reconciliation
+
+Version 0.3.0 adds a targeted native Double Take completion repair and an independently guarded all-challenges achievement check. [Double Take findings](double-take.md) document the evidence, field changes and successful live persistence test. The existing Circle eligibility check is preserved.
+
 ## Defaults and preserved diagnostics
 
-The release needs only the DLL. Without an INI, its defaults enable the Circle check, console and inventory logging, while leaving the old reward experiment disabled. The optional `doom-rune-trial-fix.ini` in the source tree is for development and is not packaged.
+The release needs only the DLL. Without an INI, its defaults enable the Circle and Double Take checks, console and inventory logging, while leaving the old reward experiment disabled. The optional `doom-rune-trial-fix.ini` in the source tree is for development and is not packaged.
 
 Press top-row **0** for the console and **Escape** to close it. `runeFixStatus` reports current ownership and achievement state. `runeFixRecheck` queues the same guarded check used automatically.
 
@@ -52,7 +56,7 @@ cmake -S . -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake -DCMAKE_BUILD
 cmake --build build-win --parallel
 ```
 
-Run the four generated Windows test executables on Windows after cross compilation. Pass the full DLL path to `mod-loader-test.exe` for the forwarding check.
+Run the five generated Windows test executables on Windows after cross compilation. Pass the full DLL path to `mod-loader-test.exe` for the forwarding check.
 
 An optional local ZIP can be generated with:
 

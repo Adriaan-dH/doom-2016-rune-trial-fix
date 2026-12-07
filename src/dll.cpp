@@ -6,6 +6,8 @@
 #include "reward_policy.hpp"
 #include "circle_policy.hpp"
 #include "circle_build.hpp"
+#include "challenge_policy.hpp"
+#include "challenge_build.hpp"
 #include "console_input.hpp"
 #include <array>
 #include <atomic>
@@ -21,11 +23,12 @@
 #include <vector>
 
 namespace {
-constexpr const char* version = "0.2.0";
+constexpr const char* version = "0.3.0";
 uintptr_t image = 0;
 wchar_t game_directory[MAX_PATH]{}, ini_path[MAX_PATH]{};
 // Keep the unproven reward experiment opt-in. Diagnostics remain available.
-bool repair_rewards = false, console_enabled = true, trace_inventory = true, circle_enabled = true;
+bool repair_rewards = false, console_enabled = true, trace_inventory = true, circle_enabled = true,
+     challenge_enabled = true;
 std::atomic<int> ready{0};
 using Qpc = BOOL(WINAPI*)(LARGE_INTEGER*);
 Qpc real_qpc = nullptr;
@@ -320,7 +323,7 @@ uintptr_t native_achievement_system() noexcept {
     return read_field<uintptr_t>(system) == image + doom::circle::build::achievement_vtable ? system : 0;
 }
 
-bool circle_steam_state(bool& unlocked) noexcept {
+bool steam_achievement_state(bool& unlocked, const char* backend = doom::circle::backend_name) noexcept {
     // Read only this achievement through the same Steam accessor and query
     // slot used by the game's own implementation. Awarding is left to DOOM.
     const auto getter = read_field<uintptr_t>(image + doom::circle::build::steam_user_stats_import);
@@ -332,8 +335,7 @@ bool circle_steam_state(bool& unlocked) noexcept {
     if (!stats || !query)
         return false;
     unlocked = false;
-    return reinterpret_cast<bool (*)(uintptr_t, const char*, bool*)>(query)(stats, doom::circle::backend_name,
-                                                                            &unlocked);
+    return reinterpret_cast<bool (*)(uintptr_t, const char*, bool*)>(query)(stats, backend, &unlocked);
 }
 
 void queue_circle_check(uintptr_t game) noexcept {
@@ -402,7 +404,7 @@ void process_circle_check(uintptr_t system) {
         return;
     }
     bool unlocked = false;
-    if (!circle_steam_state(unlocked))
+    if (!steam_achievement_state(unlocked))
         return; // Steam has not supplied achievement data yet.
     if (unlocked && circle_window.requests == 0) {
         log("The Circle Is Complete is already unlocked in Steam's current achievement data.");
@@ -416,7 +418,7 @@ void process_circle_check(uintptr_t system) {
     at<void (*)(uintptr_t, uintptr_t, int)>(doom::circle::build::native_unlock)(system, current.user,
                                                                                 doom::circle::achievement_id);
     bool after = false;
-    const bool accepted = circle_steam_state(after) && after;
+    const bool accepted = steam_achievement_state(after) && after;
     circle_window.submitted(now, accepted);
     circle_request_count.store(circle_window.requests);
     log(accepted
@@ -427,11 +429,237 @@ void process_circle_check(uintptr_t system) {
     original_achievement_pump(system);
 }
 
+// Mission challenge history is separate from the restored, per-map HUD state.
+// Read the native inventory's exact completion names rather than trusting a
+// displayed 2/2 value, a raw count, or completion on another campaign slot.
+template <class T> bool read_value(uintptr_t address, T& value) noexcept {
+    SIZE_T got = 0;
+    return address &&
+           ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), &value,
+                             sizeof(value), &got) &&
+           got == sizeof(value);
+}
+
+doom::challenges::History challenge_history(uintptr_t game) noexcept {
+    using namespace doom::challenges::build;
+    int count = 0;
+    uintptr_t list = 0;
+    if (!game || !read_value(game + completed_count, count) || !read_value(game + completed_list, list) ||
+        count < 0 || count > 36 || (count && !list))
+        return {};
+    doom::challenges::Catalog catalog;
+    for (int i = 0; i < count; ++i) {
+        char name[128]{};
+        if (!read_text(read_field<uintptr_t>(list, i * string_stride + string_data), name, sizeof(name)))
+            return {};
+        catalog.add(name);
+    }
+    return catalog.finish();
+}
+
+std::atomic<uint64_t> challenge_generation{0};
+std::atomic<uintptr_t> challenge_queued_game{0};
+std::atomic<bool> challenge_stored{false};
+std::atomic<unsigned> challenge_request_count{0};
+doom::circle::RetryWindow challenge_window;
+std::atomic_flag challenge_busy = ATOMIC_FLAG_INIT;
+uint64_t challenge_seen_generation = 0;
+using MapChallengeUpdate = void (*)(uintptr_t);
+MapChallengeUpdate original_challenge_update = nullptr;
+uintptr_t challenge_armed_entity = 0;
+uint64_t challenge_armed_generation = 0;
+bool challenge_record_pending = false;
+
+void queue_challenges_check(uintptr_t game) noexcept {
+    if (!challenge_enabled || !game)
+        return;
+    challenge_queued_game.store(game, std::memory_order_relaxed);
+    challenge_generation.fetch_add(1, std::memory_order_release);
+}
+
+// Only the native game update thread reads or changes these transient fields.
+// Serialized save data is left to DOOM's normal challenge and save routines.
+template <class T> bool write_field(uintptr_t address, T value) noexcept {
+    SIZE_T written = 0;
+    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(address), &value, sizeof(value),
+                              &written) &&
+           written == sizeof(value);
+}
+
+bool rearm_double_take(uintptr_t entity, uintptr_t game) {
+    using namespace doom::challenges;
+    using namespace doom::challenges::build;
+    if (!challenge_enabled || !game || read_field<uintptr_t>(entity) != image + entity_vtable ||
+        read_field<uintptr_t>(game, current_entity) != entity || read_field<int>(entity, rule_count) != 3)
+        return false;
+    const auto rules_address = read_field<uintptr_t>(entity, rules);
+    if (!rules_address)
+        return false;
+    // All three declarations must identify Advanced Research Complex. This
+    // excludes another map with similar statistics or a stale entity pointer.
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto declaration = read_field<uintptr_t>(rules_address, i * rule_stride);
+        char name[128]{};
+        if (!read_text(read_field<uintptr_t>(declaration, doom::layout::decl_name), name, sizeof(name)) ||
+            std::strcmp(name, names[doom::challenges::double_take_index - 1 + i]))
+            return false;
+    }
+    const auto generation = challenge_generation.load();
+    if (challenge_armed_entity == entity && challenge_armed_generation == generation)
+        return false;
+    const auto current = campaign_context(game);
+    const auto inventory = canonical_runes(current.player);
+    const auto history = challenge_history(game);
+    const auto rule = rules_address + rule_stride;
+    const auto declaration = read_field<uintptr_t>(rule);
+    const auto conditions = read_field<uintptr_t>(declaration, declaration_conditions);
+    const auto progress = read_field<uintptr_t>(rule, rule_progress);
+    const bool known_condition = progress && conditions && read_field<int>(rule, rule_progress_count) == 1 &&
+                                 read_field<int>(declaration, declaration_condition_count) == 1 &&
+                                 read_field<int>(conditions) == rune_found_stat &&
+                                 read_field<int>(conditions, 4) == 0 && read_field<int>(conditions, 8) == 2;
+    const int initial = read_field<int>(entity, initial_completed);
+    RepairEvidence evidence{campaign_mode(),
+                            read_field<int>(game, doom::trial_runtime + doom::layout::trial_state) == 0,
+                            current.player && current.user && current.profile && current.slot_record &&
+                                current.mode == int(doom::SlotMode::none) && !current.alternate_exit &&
+                                read_field<uintptr_t>(entity, current_player) == current.player,
+                            inventory.valid,
+                            inventory.owned,
+                            known_condition,
+                            read_field<uint8_t>(rule, rule_completed) == 1,
+                            read_field<int>(progress),
+                            initial};
+    if (!needs_repair(evidence, history))
+        return false;
+    challenge_armed_entity = entity;
+    challenge_armed_generation = generation;
+    // Initialization can mark a restored 2/2 as complete without delivering
+    // the completion event. Re-arm only that event and its progress-change
+    // notification. The next original update recomputes the real value from
+    // native stats, updates Mission Select data and records the earned name.
+    // Undo partial writes if any field cannot be changed.
+    if (!write_field<int>(progress, 1))
+        return false;
+    if (!write_field<int>(entity + initial_completed, initial - 1)) {
+        write_field<int>(progress, evidence.restored_progress);
+        return false;
+    }
+    if (!write_field<uint8_t>(rule + rule_completed, 0)) {
+        write_field<int>(entity + initial_completed, initial);
+        write_field<int>(progress, evidence.restored_progress);
+        return false;
+    }
+    challenge_record_pending = true;
+    log("Double Take | verified both ARC runes and native 2/2, but completion history is missing. Re-armed native completion.");
+    return true;
+}
+
+void map_challenge_update(uintptr_t entity) {
+    const auto game = read_field<uintptr_t>(image + doom::opengl.game);
+    rearm_double_take(entity, game);
+    // The original routine owns rewards, progress reporting, history insertion
+    // and challenge statistics. Do not substitute fabricated completed entries.
+    original_challenge_update(entity);
+    if (challenge_record_pending && entity == challenge_armed_entity &&
+        read_field<uintptr_t>(game, doom::challenges::build::current_entity) == entity) {
+        const auto history = challenge_history(game);
+        if (history.valid && history.has(doom::challenges::double_take_index)) {
+            challenge_record_pending = false;
+            log("Double Take | native completion recorded in campaign history. Disk persistence still requires verification.");
+            queue_challenges_check(game);
+        }
+    }
+}
+
+void process_challenges_check(uintptr_t system) {
+    if (!challenge_enabled || challenge_busy.test_and_set(std::memory_order_acquire))
+        return;
+    struct Unlock {
+        ~Unlock() {
+            challenge_busy.clear(std::memory_order_release);
+        }
+    } unlock;
+    const uint64_t now = GetTickCount64();
+    const auto generation = challenge_generation.load(std::memory_order_acquire);
+    if (generation != challenge_seen_generation) {
+        challenge_seen_generation = generation;
+        challenge_window.begin(now);
+        challenge_request_count.store(0);
+    }
+    if (!challenge_window.active)
+        return;
+    if (challenge_stored.load()) {
+        challenge_window.active = false;
+        return;
+    }
+    if (challenge_window.expired(now)) {
+        log("Mission challenge achievement check finished without a Steam storage confirmation.");
+        challenge_window.active = false;
+        return;
+    }
+    if (!challenge_window.due(now))
+        return;
+    challenge_window.defer(now);
+    const auto game = read_field<uintptr_t>(image + doom::opengl.game);
+    if (!game || game != challenge_queued_game.load() || system != native_achievement_system())
+        return;
+    const auto current = campaign_context(game);
+    const auto history = challenge_history(game);
+    if (!current.player || !current.user || !current.profile || !current.slot_record || !history.valid)
+        return;
+    if (!doom::challenges::award_eligible(
+            campaign_mode(), read_field<int>(game, doom::trial_runtime + doom::layout::trial_state) == 0,
+            current.mode == int(doom::SlotMode::none) && !current.alternate_exit, history)) {
+        char line[160]{};
+        std::snprintf(line, sizeof(line),
+                      "Mission challenges | saved completions=%u/36. No achievement request.", history.count);
+        log(line);
+        challenge_window.active = false;
+        return;
+    }
+    bool unlocked = false;
+    if (!steam_achievement_state(unlocked, doom::challenges::backend_name))
+        return;
+    if (unlocked && !challenge_window.requests) {
+        log("What Else Ya Got? is already unlocked in Steam's current achievement data.");
+        challenge_window.active = false;
+        return;
+    }
+    if (!challenge_window.may_request(now))
+        return;
+    // The native routine receives a fixed ID only after checking all 36 exact
+    // completion names on this slot. No other achievements can be requested.
+    at<void (*)(uintptr_t, uintptr_t, int)>(doom::circle::build::native_unlock)(
+        system, current.user, doom::challenges::achievement_id);
+    bool after = false;
+    challenge_window.submitted(now, steam_achievement_state(after, doom::challenges::backend_name) && after);
+    challenge_request_count.store(challenge_window.requests);
+    log("Mission challenges | all 36 verified. Requested What Else Ya Got? through the native award path.");
+    original_achievement_pump(system);
+}
+
+void describe_challenges(bool to_console) {
+    const auto history = challenge_history(read_field<uintptr_t>(image + doom::opengl.game));
+    char line[192]{};
+    std::snprintf(
+        line, sizeof(line),
+        "Mission challenges | history=%s count=%u/36 DoubleTake=%s requests=%u stored=%s automatic=%s",
+        history.valid ? "valid" : "unavailable", history.count,
+        history.has(doom::challenges::double_take_index) ? "recorded" : "missing",
+        challenge_request_count.load(), challenge_stored.load() ? "confirmed" : "not observed",
+        challenge_enabled ? "on" : "off");
+    log(line);
+    if (to_console)
+        at<void (*)(const char*, ...)>(doom::opengl.print)("%s\n", line);
+}
+
 void achievement_pump(uintptr_t system) {
     original_achievement_pump(system);
     if (!circle_pump_seen.exchange(true))
         log("Native achievement update hook is active.");
     process_circle_check(system);
+    process_challenges_check(system);
 }
 
 void achievement_stored(uintptr_t system, uintptr_t event) {
@@ -447,6 +675,11 @@ void achievement_stored(uintptr_t system, uintptr_t event) {
         circle_stored.store(true);
         log("Steam confirmed The Circle Is Complete was fully unlocked and stored.");
     }
+    if (doom::challenges::stored_completion(value.game_id, value.name, value.current_progress,
+                                            value.maximum_progress)) {
+        challenge_stored.store(true);
+        log("Steam confirmed What Else Ya Got? was fully unlocked and stored.");
+    }
 }
 
 void describe_circle(bool to_console) {
@@ -454,7 +687,7 @@ void describe_circle(bool to_console) {
     const auto current = campaign_context(game);
     const auto inventory = canonical_runes(current.player);
     bool unlocked = false;
-    const bool ready = circle_steam_state(unlocked);
+    const bool ready = steam_achievement_state(unlocked);
     char line[256]{};
     std::snprintf(line, sizeof(line),
                   "Circle | canonicalCatalog=%s owned=%u/12 Steam=%s requests=%u stored=%s automatic=%s",
@@ -542,14 +775,17 @@ void save_reward(uintptr_t game) {
     // the function ran, not that the save is safely on disk yet.
     describe("Native reward save returned (disk completion not verified)", game);
     queue_circle_check(game);
+    queue_challenges_check(game);
 }
 
 bool load_inventory(uintptr_t game, uintptr_t file) {
     const bool loaded = original_load(game, file);
     if (trace_inventory)
         describe(loaded ? "Native inventory load OK" : "Native inventory load failed", game);
-    if (loaded)
+    if (loaded) {
         queue_circle_check(game);
+        queue_challenges_check(game);
+    }
     return loaded;
 }
 
@@ -571,24 +807,27 @@ std::atomic<bool> commands_registered{false};
 using Startup = void (*)();
 Startup original_startup = nullptr;
 void status(const void*) {
-    describe("DOOM Rune Trial Fix 0.2.0", read_field<uintptr_t>(image + doom::opengl.game), true);
+    describe("DOOM Rune Trial Fix 0.3.0", read_field<uintptr_t>(image + doom::opengl.game), true);
     describe_circle(true);
+    describe_challenges(true);
 }
 void recheck(const void*) {
-    if (!circle_enabled) {
+    if (!circle_enabled && !challenge_enabled) {
         at<void (*)(const char*, ...)>(doom::opengl.print)(
-            "CircleAchievement is disabled in the settings file.\n");
+            "Achievement fixes are disabled in the settings file.\n");
         return;
     }
-    queue_circle_check(read_field<uintptr_t>(image + doom::opengl.game));
+    const auto game = read_field<uintptr_t>(image + doom::opengl.game);
+    queue_circle_check(game);
+    queue_challenges_check(game);
     at<void (*)(const char*, ...)>(doom::opengl.print)(
-        "Circle recheck queued. The award requires all twelve canonical runes in a campaign save.\n");
+        "Recheck queued. Awards require all twelve canonical runes or all 36 recorded mission challenges.\n");
 }
 void startup() {
     if (!commands_registered.exchange(true)) {
         const char* names[]{"runeFixStatus", "runeFixRecheck"};
-        const char* help[]{"Show native rune ownership and Circle achievement status.",
-                           "Recheck The Circle Is Complete after validating all twelve owned runes."};
+        const char* help[]{"Show rune ownership, recorded mission challenges and achievement status.",
+                           "Recheck the two supported achievements after validating their earned progress."};
         void (*callbacks[])(const void*){status, recheck};
         for (size_t i = 0; i < command_definitions.size(); ++i)
             at<void* (*)(void*, const char*, void (*)(const void*), const char*, void*, uint32_t)>(
@@ -629,6 +868,7 @@ void initialize() {
     if (hash_file(executable) != doom::opengl.sha256)
         throw std::runtime_error(
             "Unsupported executable. This release requires the verified OpenGL version.");
+    challenge_enabled = GetPrivateProfileIntW(L"Features", L"DoubleTake", 1, ini_path) != 0;
     circle_enabled = GetPrivateProfileIntW(L"Features", L"CircleAchievement", 1, ini_path) != 0;
     repair_rewards = GetPrivateProfileIntW(L"Features", L"RuneRewards", 0, ini_path) != 0;
     console_enabled = GetPrivateProfileIntW(L"Features", L"Console", 1, ini_path) != 0;
@@ -643,6 +883,7 @@ void initialize() {
     verify_site(doom::circle::build::native_stored_callback, "\x4c\x8d\x4a\x09\x33\xc9", 6);
     verify_site(doom::circle::build::native_game_mode, "\x48\x83\xec\x28\x48\x83\xc1\x20", 8);
     verify_site(doom::circle::build::native_arcade_check, "\x83\xb9\x6c\x27\x01\x00\x00", 7);
+    verify_site(doom::challenges::build::native_update, "\x48\x8b\xc4\x56\x57\x41\x54\x41\x56\x41\x57", 11);
     char enum_name[64]{}, format[16]{};
     const auto enum_pointer = read_field<uintptr_t>(image + doom::circle::build::achievement_enum_record);
     if (!read_text(enum_pointer, enum_name, sizeof(enum_name)) ||
@@ -652,6 +893,13 @@ void initialize() {
         !read_text(image + doom::circle::build::steam_name_format, format, sizeof(format)) ||
         std::strcmp(format, "ach_%i"))
         throw std::runtime_error("Circle achievement identity does not match the verified native enum");
+    char challenge_enum[64]{};
+    const auto challenge_record = image + doom::challenges::build::achievement_enum_record;
+    if (!read_text(read_field<uintptr_t>(challenge_record), challenge_enum, sizeof(challenge_enum)) ||
+        std::strcmp(challenge_enum, "GAME_ACHIEVEMENT_27") ||
+        read_field<uint64_t>(challenge_record, 8) != doom::challenges::achievement_id)
+        throw std::runtime_error(
+            "Mission challenge achievement identity differs from the verified native enum");
     if (MH_Initialize() != MH_OK)
         throw std::runtime_error("Hook initialization failed");
     auto hook = [](uintptr_t rva, void* replacement, void** original) {
@@ -668,6 +916,8 @@ void initialize() {
          reinterpret_cast<void**>(&original_achievement_pump));
     hook(doom::circle::build::native_stored_callback, reinterpret_cast<void*>(achievement_stored),
          reinterpret_cast<void**>(&original_achievement_stored));
+    hook(doom::challenges::build::native_update, reinterpret_cast<void*>(map_challenge_update),
+         reinterpret_cast<void**>(&original_challenge_update));
     if (console_enabled) {
         hook(doom::opengl.startup, reinterpret_cast<void*>(startup),
              reinterpret_cast<void**>(&original_startup));
@@ -676,7 +926,7 @@ void initialize() {
     }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK)
         throw std::runtime_error("Could not enable native hooks");
-    log("Initialized DOOM Rune Trial Fix 0.2.0 for OpenGL.");
+    log("Initialized DOOM Rune Trial Fix 0.3.0 for OpenGL.");
 }
 
 BOOL WINAPI bootstrap_qpc(LARGE_INTEGER* counter) {
@@ -785,7 +1035,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
         return TRUE;
     slash[1] = 0;
     _snwprintf(ini_path, MAX_PATH, L"%lsdoom-rune-trial-fix.ini", game_directory);
-    log("Loading DOOM Rune Trial Fix 0.2.0.");
+    log("Loading DOOM Rune Trial Fix 0.3.0.");
     if (!install_bootstrap()) {
         log("Startup timing import unavailable. Mod disabled.");
         ready.store(-1);
